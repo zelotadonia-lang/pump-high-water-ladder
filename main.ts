@@ -24,7 +24,7 @@ const sol = (x: number) => BigInt(Math.round(x * 1e9));
 const CROSS_SOL = 6; // real reserve that counts as "climbing, not launched"
 const MIN_AGE = 0; // slots; the crowd in the first slots is the signal
 const MAX_AGE = 60; // older crossings are usually a second, weaker wave
-const MIN_BUYERS = 8; // distinct buyers already in by the crossing slot // distinct buyers seen on the curve
+const MIN_BUYERS = 13; // a crowd this size in the first slots is rare, and it is the whole edge
 const MIN_TRADES = 10;
 const BUY_SHARE = 0.55; // buy volume share over the recent window
 const WINDOW = 360; // slots of trade history kept for pressure readings
