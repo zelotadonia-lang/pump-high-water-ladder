@@ -21,34 +21,34 @@ const SOL = 1_000_000_000n;
 const sol = (x: number) => BigInt(Math.round(x * 1e9));
 
 // Entry gate: reserve crossing, coin age, and who is buying.
-const CROSS_SOL = 11; // real reserve that counts as "climbing, not launched"
-const MIN_AGE = 140; // slots; bundle launches cross instantly and rug
-const MAX_AGE = 2600; // older crossings are usually a second, weaker wave
-const MIN_BUYERS = 12; // distinct buyers seen on the curve
-const MIN_TRADES = 22;
-const BUY_SHARE = 0.62; // buy volume share over the recent window
+const CROSS_SOL = 6; // real reserve that counts as "climbing, not launched"
+const MIN_AGE = 0; // slots; the crowd in the first slots is the signal
+const MAX_AGE = 240; // older crossings are usually a second, weaker wave
+const MIN_BUYERS = 7; // distinct buyers seen on the curve
+const MIN_TRADES = 10;
+const BUY_SHARE = 0.55; // buy volume share over the recent window
 const WINDOW = 360; // slots of trade history kept for pressure readings
 
 // Sizing ladder.
-const FIRST_CLIP = 0.26; // SOL, before the per-batch reserve cap trims it
-const TARGET_SOL = 1.15; // full size for a coin that keeps making highs
-const ADD_STEP = 1.06; // reserve must beat the last add level by this much
-const ADD_CLIP = 0.26;
+const FIRST_CLIP = 0.3; // SOL, before the per-batch reserve cap trims it
+const TARGET_SOL = 1.7; // ceiling; the per-coin target scales with buyer count // full size for a coin that keeps making highs
+const ADD_STEP = 1.05; // reserve must beat the last add level by this much
+const ADD_CLIP = 0.28;
 const MAX_CLIPS = 7; // per position; fees punish endless nibbling
 const MAX_EXPOSURE = 8.2; // SOL of cost across open positions
-const ADD_COOLDOWN = 6; // slots between clips on one coin
+const ADD_COOLDOWN = 4; // slots between clips on one coin
 
 // Exits, as ratios of price (virtual quote reserve over virtual token reserve).
-const HARD_STOP = 0.7; // versus average entry price
-const TRAIL = 0.74; // versus peak price, once the coin has run
+const HARD_STOP = 0.72; // versus average entry price
+const TRAIL = 0.75; // versus peak price, once the coin has run
 const TRAIL_TIGHT = 0.83; // after the partial sale
-const PARTIAL_AT = 2.1; // sell part here, versus average entry price
+const PARTIAL_AT = 2.0; // sell part here, versus average entry price
 const PARTIAL_FRAC = 0.4;
 const STALE_SLOTS = 5200; // held this long without progress: leave
 const STALE_GAIN = 1.12;
 
 // Guardrail scouts for the 20-coin round-trip bar.
-const SCOUT_AFTER = 24000; // slots into the window before scouts start
+const SCOUT_AFTER = 18000; // slots into the window before scouts start
 const SCOUT_NEED = 23; // distinct round-tripped coins aimed for
 const SCOUT_SOL = 0.045;
 const SCOUT_HOLD = 420; // slots, then sell whatever happened
@@ -76,6 +76,7 @@ interface Held {
   partialDone: boolean;
   scout: boolean;
   spent: number; // SOL sent in buys, for the target check
+  target: number;
 }
 
 const tapes = new Map<string, Tape>();
@@ -170,7 +171,7 @@ function decide(state: BotState, batch: Batch): OrderInput[] {
     const price = priceOf(curve.virtual_quote_reserves, curve.virtual_token_reserves);
     if (price <= 0) continue;
     if (!h) {
-      held.set(mint, { entrySlot: now, clips: 1, lastClip: now, lastAddReserve: reserveOf(state, mint), peakPrice: price, partialDone: false, scout: false, spent: Number(pos.cost_lamports) / 1e9 });
+      held.set(mint, { entrySlot: now, clips: 1, lastClip: now, lastAddReserve: reserveOf(state, mint), peakPrice: price, partialDone: false, scout: false, spent: Number(pos.cost_lamports) / 1e9, target: TARGET_SOL });
       continue;
     }
     if (price > h.peakPrice) h.peakPrice = price;
@@ -198,14 +199,14 @@ function decide(state: BotState, batch: Batch): OrderInput[] {
   // Ladder adds: only into a fresh reserve high, only while buyers lead.
   for (const [mint, h] of held) {
     if (h.scout || selling.has(mint) || !state.positions.has(mint)) continue;
-    if (h.clips >= MAX_CLIPS || h.spent >= TARGET_SOL) continue;
+    if (h.clips >= MAX_CLIPS || h.spent >= h.target) continue;
     if (now - h.lastClip < ADD_COOLDOWN) continue;
     if (exposure(state) >= MAX_EXPOSURE) break;
     const reserve = reserveOf(state, mint);
     const t = tapes.get(mint);
     if (!t || reserve < h.lastAddReserve * ADD_STEP) continue;
     if (pressure(t) < 0.5) continue;
-    if (clip(state, mint, Math.min(ADD_CLIP, TARGET_SOL - h.spent), orders)) {
+    if (clip(state, mint, Math.min(ADD_CLIP, h.target - h.spent), orders)) {
       h.clips += 1;
       h.lastClip = now;
       h.lastAddReserve = reserve;
@@ -221,13 +222,13 @@ function decide(state: BotState, batch: Batch): OrderInput[] {
       if (t.born < 0) continue;
       const age = now - t.born;
       if (age < MIN_AGE || age > MAX_AGE) continue;
-      if (now - t.crossedAt > 420) continue; // the crossing must be fresh news
+      if (now - t.crossedAt > 140) continue; // the crossing must be fresh news
       if (t.buyers.size < MIN_BUYERS || t.trades < MIN_TRADES) continue;
       const reserve = reserveOf(state, mint);
-      if (reserve < CROSS_SOL * 0.94 || reserve > CROSS_SOL * 1.85 || reserve < t.peakReserve * 0.9) continue;
+      if (reserve < CROSS_SOL * 0.94 || reserve > CROSS_SOL * 2.6 || reserve < t.peakReserve * 0.9) continue;
       const p = pressure(t);
       if (p < BUY_SHARE) continue;
-      candidates.push({ mint, score: reserve * p + t.buyers.size * 0.05 });
+      candidates.push({ mint, score: t.buyers.size * 2 + reserve * p });
     }
     candidates.sort((a, b) => b.score - a.score);
     for (const c of candidates) {
@@ -235,7 +236,7 @@ function decide(state: BotState, batch: Batch): OrderInput[] {
       if (clip(state, c.mint, FIRST_CLIP, orders)) {
         const t = tapes.get(c.mint)!;
         t.entries += 1;
-        held.set(c.mint, { entrySlot: now, clips: 1, lastClip: now, lastAddReserve: reserveOf(state, c.mint), peakPrice: 0, partialDone: false, scout: false, spent: 0 });
+        held.set(c.mint, { entrySlot: now, clips: 1, lastClip: now, lastAddReserve: reserveOf(state, c.mint), peakPrice: 0, partialDone: false, scout: false, spent: 0, target: (tapes.get(c.mint)!.buyers.size >= 15 ? 1.7 : tapes.get(c.mint)!.buyers.size >= 10 ? 1.0 : 0.5) });
         console.error(`enter ${c.mint.slice(0, 6)} reserve=${reserveOf(state, c.mint).toFixed(1)}`);
       }
     }
@@ -256,7 +257,7 @@ function decide(state: BotState, batch: Batch): OrderInput[] {
         }
       }
       if (best && clip(state, best, SCOUT_SOL, orders)) {
-        held.set(best, { entrySlot: now, clips: 1, lastClip: now, lastAddReserve: bestReserve, peakPrice: 0, partialDone: true, scout: true, spent: 0 });
+        held.set(best, { entrySlot: now, clips: 1, lastClip: now, lastAddReserve: bestReserve, peakPrice: 0, partialDone: true, scout: true, spent: 0, target: SCOUT_SOL });
       }
     }
   }
