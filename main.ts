@@ -23,8 +23,8 @@ const sol = (x: number) => BigInt(Math.round(x * 1e9));
 // Entry gate: reserve crossing, coin age, and who is buying.
 const CROSS_SOL = 6; // real reserve that counts as "climbing, not launched"
 const MIN_AGE = 0; // slots; the crowd in the first slots is the signal
-const MAX_AGE = 240; // older crossings are usually a second, weaker wave
-const MIN_BUYERS = 7; // distinct buyers seen on the curve
+const MAX_AGE = 60; // older crossings are usually a second, weaker wave
+const MIN_BUYERS = 8; // distinct buyers already in by the crossing slot // distinct buyers seen on the curve
 const MIN_TRADES = 10;
 const BUY_SHARE = 0.55; // buy volume share over the recent window
 const WINDOW = 360; // slots of trade history kept for pressure readings
@@ -44,7 +44,7 @@ const TRAIL = 0.75; // versus peak price, once the coin has run
 const TRAIL_TIGHT = 0.83; // after the partial sale
 const PARTIAL_AT = 2.0; // sell part here, versus average entry price
 const PARTIAL_FRAC = 0.4;
-const STALE_SLOTS = 5200; // held this long without progress: leave
+const STALE_SLOTS = 2600; // held this long without progress: leave
 const STALE_GAIN = 1.12;
 
 // Guardrail scouts for the 20-coin round-trip bar.
@@ -63,6 +63,7 @@ interface Tape {
   recent: { slot: number; buy: number; sell: number }[];
   peakReserve: number;
   crossedAt: number; // slot reserve first reached CROSS_SOL, -1 if never
+  buyersAtCross: number;
   entries: number;
   lastExit: number;
 }
@@ -93,7 +94,7 @@ const reserveOf = (state: BotState, mint: string) => {
 function tapeFor(mint: string, slot: number): Tape {
   let t = tapes.get(mint);
   if (!t) {
-    t = { born: -1, buyers: new Set(), trades: 0, recent: [], peakReserve: 0, crossedAt: -1, entries: 0, lastExit: -1 };
+    t = { born: -1, buyers: new Set(), trades: 0, recent: [], peakReserve: 0, crossedAt: -1, buyersAtCross: 0, entries: 0, lastExit: -1 };
     tapes.set(mint, t);
   }
   return t;
@@ -112,7 +113,7 @@ function watch(state: BotState, batch: Batch) {
       while (t.recent.length && t.recent[0].slot < batch.slot - WINDOW) t.recent.shift();
       const r = Number(BigInt(e.real_quote_reserves)) / 1e9;
       if (r > t.peakReserve) t.peakReserve = r;
-      if (t.crossedAt < 0 && r >= CROSS_SOL) t.crossedAt = e.slot;
+      if (t.crossedAt < 0 && r >= CROSS_SOL) { t.crossedAt = e.slot; t.buyersAtCross = t.buyers.size; }
     }
   }
   for (const f of batch.fills) {
@@ -223,12 +224,12 @@ function decide(state: BotState, batch: Batch): OrderInput[] {
       const age = now - t.born;
       if (age < MIN_AGE || age > MAX_AGE) continue;
       if (now - t.crossedAt > 140) continue; // the crossing must be fresh news
-      if (t.buyers.size < MIN_BUYERS || t.trades < MIN_TRADES) continue;
+      if (t.buyersAtCross < MIN_BUYERS || t.trades < MIN_TRADES) continue;
       const reserve = reserveOf(state, mint);
       if (reserve < CROSS_SOL * 0.94 || reserve > CROSS_SOL * 2.6 || reserve < t.peakReserve * 0.9) continue;
       const p = pressure(t);
       if (p < BUY_SHARE) continue;
-      candidates.push({ mint, score: t.buyers.size * 2 + reserve * p });
+      candidates.push({ mint, score: t.buyersAtCross * 2 + reserve * p });
     }
     candidates.sort((a, b) => b.score - a.score);
     for (const c of candidates) {
@@ -236,7 +237,7 @@ function decide(state: BotState, batch: Batch): OrderInput[] {
       if (clip(state, c.mint, FIRST_CLIP, orders)) {
         const t = tapes.get(c.mint)!;
         t.entries += 1;
-        held.set(c.mint, { entrySlot: now, clips: 1, lastClip: now, lastAddReserve: reserveOf(state, c.mint), peakPrice: 0, partialDone: false, scout: false, spent: 0, target: (tapes.get(c.mint)!.buyers.size >= 15 ? 1.7 : tapes.get(c.mint)!.buyers.size >= 10 ? 1.0 : 0.5) });
+        held.set(c.mint, { entrySlot: now, clips: 1, lastClip: now, lastAddReserve: reserveOf(state, c.mint), peakPrice: 0, partialDone: false, scout: false, spent: 0, target: (tapes.get(c.mint)!.buyersAtCross >= 15 ? 1.7 : tapes.get(c.mint)!.buyersAtCross >= 11 ? 1.0 : 0.5) });
         console.error(`enter ${c.mint.slice(0, 6)} reserve=${reserveOf(state, c.mint).toFixed(1)}`);
       }
     }
