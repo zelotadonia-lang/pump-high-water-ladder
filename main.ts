@@ -23,23 +23,23 @@ const sol = (x: number) => BigInt(Math.round(x * 1e9));
 // Entry gate: reserve crossing, coin age, and who is buying.
 const CROSS_SOL = 11; // real reserve that counts as "climbing, not launched"
 const MIN_AGE = 140; // slots; bundle launches cross instantly and rug
-const MAX_AGE = 4200; // older crossings are usually a second, weaker wave
-const MIN_BUYERS = 9; // distinct buyers seen on the curve
+const MAX_AGE = 2600; // older crossings are usually a second, weaker wave
+const MIN_BUYERS = 12; // distinct buyers seen on the curve
 const MIN_TRADES = 22;
-const BUY_SHARE = 0.58; // buy volume share over the recent window
+const BUY_SHARE = 0.62; // buy volume share over the recent window
 const WINDOW = 360; // slots of trade history kept for pressure readings
 
 // Sizing ladder.
-const FIRST_CLIP = 0.34; // SOL, before the per-batch reserve cap trims it
-const TARGET_SOL = 1.35; // full size for a coin that keeps making highs
-const ADD_STEP = 1.045; // reserve must beat the last add level by this much
-const ADD_CLIP = 0.3;
+const FIRST_CLIP = 0.26; // SOL, before the per-batch reserve cap trims it
+const TARGET_SOL = 1.15; // full size for a coin that keeps making highs
+const ADD_STEP = 1.06; // reserve must beat the last add level by this much
+const ADD_CLIP = 0.26;
 const MAX_CLIPS = 7; // per position; fees punish endless nibbling
 const MAX_EXPOSURE = 8.2; // SOL of cost across open positions
 const ADD_COOLDOWN = 6; // slots between clips on one coin
 
 // Exits, as ratios of price (virtual quote reserve over virtual token reserve).
-const HARD_STOP = 0.76; // versus average entry price
+const HARD_STOP = 0.7; // versus average entry price
 const TRAIL = 0.74; // versus peak price, once the coin has run
 const TRAIL_TIGHT = 0.83; // after the partial sale
 const PARTIAL_AT = 2.1; // sell part here, versus average entry price
@@ -92,7 +92,7 @@ const reserveOf = (state: BotState, mint: string) => {
 function tapeFor(mint: string, slot: number): Tape {
   let t = tapes.get(mint);
   if (!t) {
-    t = { born: slot, buyers: new Set(), trades: 0, recent: [], peakReserve: 0, crossedAt: -1, entries: 0, lastExit: -1 };
+    t = { born: -1, buyers: new Set(), trades: 0, recent: [], peakReserve: 0, crossedAt: -1, entries: 0, lastExit: -1 };
     tapes.set(mint, t);
   }
   return t;
@@ -166,6 +166,7 @@ function decide(state: BotState, batch: Batch): OrderInput[] {
     const curve = state.curves.get(mint);
     const h = held.get(mint);
     if (!curve || curve.complete || pos.token_amount === 0n) continue;
+    if ([...state.pending.values()].some((p) => p.order.side === 'sell' && p.order.mint === mint)) continue;
     const price = priceOf(curve.virtual_quote_reserves, curve.virtual_token_reserves);
     if (price <= 0) continue;
     if (!h) {
@@ -217,12 +218,13 @@ function decide(state: BotState, batch: Batch): OrderInput[] {
     for (const [mint, t] of tapes) {
       if (held.has(mint) || state.positions.has(mint) || t.crossedAt < 0) continue;
       if (t.entries >= 2 || (t.lastExit > 0 && now - t.lastExit < 900)) continue;
+      if (t.born < 0) continue;
       const age = now - t.born;
       if (age < MIN_AGE || age > MAX_AGE) continue;
-      if (now - t.crossedAt > 700) continue; // the crossing must be fresh news
+      if (now - t.crossedAt > 420) continue; // the crossing must be fresh news
       if (t.buyers.size < MIN_BUYERS || t.trades < MIN_TRADES) continue;
       const reserve = reserveOf(state, mint);
-      if (reserve < CROSS_SOL * 0.94 || reserve < t.peakReserve * 0.86) continue;
+      if (reserve < CROSS_SOL * 0.94 || reserve > CROSS_SOL * 1.85 || reserve < t.peakReserve * 0.9) continue;
       const p = pressure(t);
       if (p < BUY_SHARE) continue;
       candidates.push({ mint, score: reserve * p + t.buyers.size * 0.05 });
